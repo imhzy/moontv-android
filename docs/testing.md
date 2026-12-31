@@ -11,6 +11,24 @@
 - 覆盖遥控器搜索、同名结果归并、换源续播、暂停、跳转、1.5 倍速、手选弹幕、片头跳过、自动进入下一集及读取播放信息。通过读取模拟器二维码并提交 HTTP 表单，验证订阅地址回填和频道播放。
 - 单元测试覆盖 MoonTV 记录格式、片尾时间方向、M3U 和 HLS、季集匹配、XML 与 JSON、定位与防重叠、流式搜索、过期会话、跳转处理、外部弹幕服务的 Cookie 隔离。运行 `./gradlew testDebugUnitTest lintDebug`，报告位于 `app/build/reports/`。
 
+## 复测智能广告过滤
+
+本地单元测试用 `./gradlew testDebugUnitTest --tests '*AdFilterTest'`。测试数据全部合成。以下可选设备测试只依赖 FFmpeg、Python 3、ADB 与调试包，无需连接 MoonTV 后台。使用专用测试设备，测试会清空调试包的设置和测试片库。
+
+先运行 `./tools/ad-fixture.sh`，它会在临时目录生成无音轨的 H.264 测试图，并在本机环回地址的 37921 端口提供清单。在另一个终端用 `adb devices` 确认测试设备，替换下面的序列号。
+
+```sh
+export ANDROID_SERIAL=emulator-5554
+./gradlew assembleDebug assembleDebugAndroidTest
+adb install -r -t app/build/outputs/apk/debug/app-debug.apk
+adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb reverse tcp:37921 tcp:37921
+adb shell am instrument -w -e adFixture true -e class 'tv.moon.redmi.RemoteFlowTest#adPlayback' tv.moon.redmi.debug.test/androidx.test.runner.AndroidJUnitRunner
+adb reverse --remove tcp:37921
+```
+
+预期输出 `OK (1 test)`。清单在开头、第 318 秒和第 636 秒各放置同一组 6 个分片，每组 18 秒。首次启动的首个视频请求应为 `/main/6.ts`，主动回看时应请求 `/insert/0.ts`。测试还检查自动跳过中间和结尾、手动快退、从第 120 秒续播、没有分段边界及关闭过滤时的原始起点。在第一个终端按 Ctrl+C 清理合成文件。
+
 ## 在本机复现
 
 确保测试目录独立，使用有 Node.js、pnpm 和 FFmpeg 的开发机。先将兼容的 MoonTV 服务端源码放在本仓库的同级目录 `../MoonTV`。以下命令从 Android 项目根目录开始执行。示例服务只监听本机环回地址，用于模拟器。
@@ -48,7 +66,7 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb shell am instrument -w tv.moon.redmi.debug.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-在原生 1920×1080 的专用模拟器上，可再用 `adb shell wm size 1280x720` 切换分辨率，重跑最后一行，结束后执行 `adb shell wm size reset`。预期两轮均得到 `OK (9 tests)`。按键与验证范围见[遥控器指南](remote.md)。
+在原生 1920×1080 的专用模拟器上，可再用 `adb shell wm size 1280x720` 切换分辨率，重跑最后一行，结束后执行 `adb shell wm size reset`。预期两轮常规用例均有 9 组通过，单独运行的广告过滤用例默认跳过。按键与验证范围见[遥控器指南](remote.md)。
 
 ### 复测云端数据
 

@@ -30,6 +30,8 @@ class WatchActivity : TvActivity(), Player.Listener {
     private var position = 0L
     private var resume = true
     private var player: ExoPlayer? = null
+    private lateinit var sourceFactory: DefaultMediaSourceFactory
+    private var ads: AdPlayback? = null
     private lateinit var surface: PlayerView
     private lateinit var danmaku: DanmakuView
     private lateinit var hud: FrameLayout
@@ -167,8 +169,9 @@ class WatchActivity : TvActivity(), Player.Listener {
             .readTimeout(14, TimeUnit.SECONDS).build()
         val factory = OkHttpDataSource.Factory(client).setUserAgent("MoonTV/1.0 (Android TV)")
         val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        sourceFactory = DefaultMediaSourceFactory(factory)
         val exo = ExoPlayer.Builder(this, renderers).setLoadControl(load)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+            .setMediaSourceFactory(sourceFactory)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true).build()
         player = exo
@@ -196,6 +199,9 @@ class WatchActivity : TvActivity(), Player.Listener {
         val p = player ?: return
         clearDigits()
         if (modal) dismiss()
+        ads?.close()
+        ads = null
+        danmaku.adSession = null
         if (reset) attempted.clear()
         attempted.add(film.key)
         error = ""
@@ -212,15 +218,26 @@ class WatchActivity : TvActivity(), Player.Listener {
         dmStatus = ""
         status.text = if (live) "正在切换频道…" else "正在缓冲   ·   ${film.sourceName}"
         status.visibility = View.VISIBLE
-        if (link.toHttpUrlOrNull() == null) {
+        val uri = link.toHttpUrlOrNull()
+        if (uri == null) {
             p.stop()
             fail("无效的播放地址")
             return
         }
         val media = MediaItem.Builder().setUri(link)
-        if (link.substringBefore('?').endsWith(".m3u8", true)) media.setMimeType(MimeTypes.APPLICATION_M3U8)
+        val hls = uri.encodedPath.endsWith(".m3u8", true)
+        if (hls) media.setMimeType(MimeTypes.APPLICATION_M3U8)
         if (live) p.setMediaItem(media.build()) else {
-            p.setMediaItem(media.build(), start.coerceAtLeast(0L))
+            if (hls) {
+                val options = adOptions
+                val filter = AdPlayback(sourceFactory.createMediaSource(media.build()), p, start <= 0,
+                    options, seeking = { target != null }) {
+                    note("已跳过疑似广告  " + ((it.endMs - it.startMs + 500) / 1000) + " 秒")
+                }
+                ads = filter
+                val useDefault = start <= 0 && options.enabled && options.start
+                p.setMediaSource(filter.source, if (useDefault) C.TIME_UNSET else start.coerceAtLeast(0L))
+            } else p.setMediaItem(media.build(), start.coerceAtLeast(0L))
             loadComments()
         }
         p.playWhenReady = autoplay
@@ -252,6 +269,7 @@ class WatchActivity : TvActivity(), Player.Listener {
         val length = total
         if (length <= 0) return
         skipIntro(length)
+        ads?.checkPosition()
         if (skip.enabled && !bypassOutro && skip.outro * 1000L in 1 until length &&
             pos >= length - skip.outro * 1000L && film.guide.adjacent(index, 1) != null && settings.getBoolean("next", true)) {
             step(1)
@@ -371,6 +389,7 @@ class WatchActivity : TvActivity(), Player.Listener {
     private fun applySeek() {
         val ms = target ?: return
         target = null
+        ads?.session?.manualSeek(ms)
         player?.seekTo(ms)
         danmaku.invalidate()
         publishState()
@@ -461,7 +480,10 @@ class WatchActivity : TvActivity(), Player.Listener {
             Player.STATE_READY -> {
                 canSave = true
                 status.visibility = View.GONE
+                ads?.ready()
+                danmaku.adSession = ads?.session
                 skipIntro(total)
+                if (player?.playWhenReady == true) ads?.checkPosition()
                 danmaku.invalidate()
             }
             Player.STATE_ENDED -> {
@@ -509,6 +531,9 @@ class WatchActivity : TvActivity(), Player.Listener {
 
     override fun onStop() {
         if (player != null) {
+            ads?.close()
+            ads = null
+            danmaku.adSession = null
             session?.close()
             session = null
             dismiss()
@@ -557,7 +582,7 @@ class WatchActivity : TvActivity(), Player.Listener {
         val modes = listOf(AspectRatioFrameLayout.RESIZE_MODE_FIT, AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
             AspectRatioFrameLayout.RESIZE_MODE_FILL)
         choose("画面比例", listOf("原始比例", "裁剪铺满", "拉伸全屏"), modes.indexOf(surface.resizeMode),
-            back = if (live) null else ({ moreMenu(3) })) {
+            back = if (live) null else ({ moreMenu(4) })) {
             surface.resizeMode = modes[it]
             settings.edit().putInt("fit", modes[it]).apply()
         }
@@ -566,23 +591,42 @@ class WatchActivity : TvActivity(), Player.Listener {
     private fun moreMenu(focus: Int = 0) {
         val next = settings.getBoolean("next", true)
         choose("播放设置", listOf("上一集", "从头播放", "自动连播    ${if (next) "开" else "关"}",
-            "画面比例", "视频清晰度", "音轨", "内嵌字幕", "播放信息"), focusAt = focus) { i ->
+            "智能广告过滤    $adModeLabel", "画面比例", "视频清晰度", "音轨", "内嵌字幕", "播放信息"), focusAt = focus) { i ->
             when (i) {
                 0 -> step(-1)
                 1 -> begin()
                 2 -> { settings.edit().putBoolean("next", !next).apply(); moreMenu(i) }
-                3 -> aspectMenu()
-                4 -> trackMenu(C.TRACK_TYPE_VIDEO, "视频清晰度", i)
-                5 -> trackMenu(C.TRACK_TYPE_AUDIO, "音轨", i)
-                6 -> trackMenu(C.TRACK_TYPE_TEXT, "内嵌字幕", i)
-                7 -> playbackInfo()
+                3 -> adMenu(back = { moreMenu(i) }, changed = {
+                    ads?.session?.options = it
+                    danmaku.invalidate()
+                }, replay = ads?.session?.last?.let { part ->
+                    {
+                        previewSeek(part.startMs)
+                        applySeek()
+                        player?.play()
+                        Unit
+                    }
+                })
+                4 -> aspectMenu()
+                5 -> trackMenu(C.TRACK_TYPE_VIDEO, "视频清晰度", i)
+                6 -> trackMenu(C.TRACK_TYPE_AUDIO, "音轨", i)
+                7 -> trackMenu(C.TRACK_TYPE_TEXT, "内嵌字幕", i)
+                8 -> playbackInfo()
             }
         }
     }
 
+    private fun adSummary(): String {
+        if (!adOptions.enabled) return "智能广告过滤    已关闭"
+        val parts = ads?.session?.breaks.orEmpty()
+        if (parts.isEmpty()) return "未识别到高可信广告段"
+        val seconds = (parts.sumOf { it.endMs - it.startMs } + 500) / 1000
+        return "疑似广告    ${parts.size} 段  ·  $seconds 秒"
+    }
+
     private fun playbackInfo() {
         val p = player ?: return
-        val panel = sheet(back = { moreMenu(7) })
+        val panel = sheet(back = { moreMenu(8) })
         panel.text("播放信息", 39, 51, 474, 55, 32, bold = true)
         val info = panel.text("", 40, 116, 485, 415, 20, WHITE, lines = 12)
         panel.action("关闭", 40, 572, 195) { dismiss(back = true) }.requestFocus()
@@ -598,6 +642,7 @@ class WatchActivity : TvActivity(), Player.Listener {
                     "已丢弃    ${stats?.droppedBufferCount ?: 0} 帧",
                     "缓冲    ${p.totalBufferedDuration / 1000} 秒",
                     "弹幕    ${danmaku.comments.size} 条",
+                    adSummary(),
                     if (app.economy) "低内存模式" else "标准内存模式").joinToString("\n")
                 delay(1000)
             }

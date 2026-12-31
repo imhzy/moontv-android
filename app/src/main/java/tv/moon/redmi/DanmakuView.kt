@@ -12,6 +12,7 @@ class DanmakuView(context: Context) : View(context) {
     private val prefs = (context.applicationContext as MoonApp).prefs
     private val economy = (context.applicationContext as MoonApp).economy
     var player: Player? = null
+    internal var adSession: AdSession? = null
     private val timeline = Timeline()
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFakeBoldText = true }
     private val measure: (String) -> Float = { pen.measureText(it) }
@@ -41,7 +42,8 @@ class DanmakuView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val playback = player ?: return
         if (playback.playbackState != Player.STATE_READY || comments.isEmpty() || width == 0 || height == 0) return
-        val now = playback.currentPosition - offset * 1000L
+        val position = playback.currentPosition
+        val now = (adSession?.commentTime(position) ?: position) - offset * 1000L
         val font = height * size / 720f
         val gap = font * 1.35f
         val lanes = (height * area / 100 / gap).toInt().coerceIn(1, if (economy) 9 else 18)

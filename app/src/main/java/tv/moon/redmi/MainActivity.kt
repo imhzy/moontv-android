@@ -704,7 +704,7 @@ class MainActivity : TvActivity() {
             page.findViewWithTag<TextView>("pref-$row")?.requestFocus()
         }
         fun line(index: Int, label: String, value: String, click: () -> Unit) {
-            val row = page.action("$label      $value", 550, 117 + index * 70, 662, 58, 19) { click() }
+            val row = page.action("$label      $value", 550, 110 + index * 64, 662, 54, 19) { click() }
             row.tag = "pref-$index"
             rows.add(row)
             if (index == 0) enterPage = { row.requestFocus() }
@@ -761,7 +761,8 @@ class MainActivity : TvActivity() {
         toggle(4, "自动连播", "next")
         line(5, "直播频道", "管理订阅") { open(4) }
         line(6, "遥控器", "跳转、换台和按键检测") { remoteSettings() }
-        line(7, "切换服务器 / 退出登录", "") {
+        line(7, "智能广告过滤", adModeLabel) { adMenu(back = { refresh(7) }) }
+        line(8, "切换服务器 / 退出登录", "") {
             choose("退出当前账号？", listOf("取消", "退出登录")) { i ->
                 if (i == 1) {
                     val api = lib.api

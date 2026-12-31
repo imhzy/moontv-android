@@ -364,7 +364,11 @@ open class TvActivity : Activity() {
             setOnClickListener { dismiss(); onPick(i) }
         }
         val list = panel.list(25, 108, 490, 516, 1, adapter)
-        list.select(focusAt.coerceIn(options.indices))
+        // Some TV builds transfer focus to the row nearest the previous button on layout.
+        // Set the requested row after layout, before the first frame is displayed.
+        val initial = focusAt.coerceIn(options.indices)
+        list.scrollToPosition(initial)
+        androidx.core.view.OneShotPreDrawListener.add(list) { list.select(initial) }
         if (detail != null) probes = ui.launch {
             options.indices.take(16).forEach { i ->
                 launch {
