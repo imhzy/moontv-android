@@ -1,0 +1,45 @@
+# Android / Gradle / IDE
+.gradle/
+.kotlin/
+.idea/
+.cxx/
+.externalNativeBuild/
+**/build/
+local.properties
+*.iml
+.DS_Store
+*.log
+
+# Generated installers and archives
+/dist/
+*.apk
+*.aab
+*.apks
+*.idsig
+*.zip
+*.ab
+*.hprof
+*.db
+*.sqlite*
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.properties.local
+*.local.properties
+key.properties
+keystore.properties
+signing.properties
+secrets.properties
+google-services.json
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pass
+*.pem
+*.key
+*.pk8
+*.der
+*.mobileprovision
