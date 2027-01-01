@@ -15,7 +15,28 @@ import java.io.Reader
 
 data class Comment(val ms: Long, val mode: Int, val color: Int, val text: String)
 data class Track(val id: String, val title: String)
-data class Series(val title: String, val tracks: List<Track>)
+data class Series(val title: String, val tracks: List<Track>) {
+    fun forEpisode(number: Int): Track? {
+        val regular = tracks.filterNot { EpisodeGuide.isSpecial(it.title) }
+        val numbered = regular.filter { it.number > 0 }
+        return if (numbered.isEmpty()) regular.getOrNull(number - 1)
+            else numbered.firstOrNull { it.number == number }
+    }
+}
+
+private val Track.number get() = Danmaku.episode(title, -1)
+
+// Remember the actual episode picked by the viewer, even in a reversed or sparse list.
+internal class TrackSelection(private val series: Series, private val row: Int, private val episode: Int) {
+    fun resolve(current: Int): Track? {
+        val anchor = series.tracks[row]
+        if (current == episode) return anchor
+        if (EpisodeGuide.isSpecial(anchor.title)) return null
+        val delta = current - episode
+        if (anchor.number > 0) return series.forEpisode(anchor.number + delta)
+        return series.tracks.getOrNull(row + delta)?.takeIf { it.number == 0 && !EpisodeGuide.isSpecial(it.title) }
+    }
+}
 
 object Danmaku {
     private const val LIMIT = 40000
@@ -28,7 +49,7 @@ object Danmaku {
         if ('十' !in value) return digit(value).coerceAtLeast(1)
         return digit(value.substringBefore('十')).coerceAtLeast(1) * 10 + digit(value.substringAfter('十'))
     }
-    private val numberRe = Regex("""(?:第\s*|EP?\s*)(\d{1,4})(?:[集话期]|\b)""", RegexOption.IGNORE_CASE)
+    private val numberRe = Regex("""(?:第\s*|EP?\s*|^\s*)(\d{1,4})(?:\s*[集话期]|\b)""", RegexOption.IGNORE_CASE)
     private val onlyNumber = Regex("""(?:^|\D)(\d{1,4})(?:[集话期]|$)""")
     fun episode(label: String, index: Int) =
         (numberRe.find(label) ?: onlyNumber.find(label))?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 } ?: index + 1
@@ -89,23 +110,53 @@ class DanmakuApi(base: String, api: MoonApi) {
         }.filter { s -> s.tracks.isNotEmpty() }.toList()
     }
 
-    suspend fun match(film: Film, index: Int, platform: String): Track? {
+    private suspend fun match(film: Film, index: Int, platform: String, number: Int): Track? {
         val name = Danmaku.fileName(film, index, platform)
         val body = JSONObject().put("fileName", name).toString().toRequestBody("application/json".toMediaType())
-        val match = try {
-            http.read(Request.Builder().url("$root/api/v2/match").post(body).build()) {
-                JSONObject(it.body!!.string()).optJSONArray("matches").objects().firstOrNull()
-            }
-        } catch (e: ServiceError) {
-            if (e.status != 404 && e.status != 405) throw e
+        return http.read(Request.Builder().url("$root/api/v2/match").post(body).build()) {
+            val result = JSONObject(it.body!!.string())
+            if (!result.optBoolean("isMatched", true)) return@read null
+            val candidates = result.optJSONArray("matches").objects()
+                .map { o -> Track(o.str("episodeId"), o.str("episodeTitle")) }
+                .filter { t -> t.id.isNotBlank() && !EpisodeGuide.isSpecial(t.title) }.toList()
+            candidates.firstOrNull { t -> t.number == number }
+                ?: candidates.firstOrNull { t -> t.number == 0 }
+        }
+    }
+
+    // null means no track matched. An empty list means a track exists but has no comments.
+    internal suspend fun automatic(film: Film, index: Int, platform: String, preferred: Track? = null): List<Comment>? {
+        val number = Danmaku.episode(film.label(index), index)
+        val tried = mutableSetOf<String>()
+        var empty = false
+        var failure: Exception? = null
+        suspend fun <T> attempt(block: suspend () -> T): T? = try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = e
             null
         }
-        if (match != null && match.str("episodeId").isNotBlank())
-            return Track(match.str("episodeId"), match.str("episodeTitle"))
-        val series = search(film.title).firstOrNull { it.title.substringBefore(" · ") == film.title }
-            ?: return null
-        val number = Danmaku.episode(film.label(index), index)
-        return series.tracks.firstOrNull { Danmaku.episode(it.title, -1) == number } ?: series.tracks.getOrNull(index)
+        suspend fun comments(track: Track?): List<Comment>? {
+            if (track == null || !tried.add(track.id)) return null
+            val items = attempt { load(track) } ?: return null
+            if (items.isEmpty()) empty = true
+            return items.takeIf { it.isNotEmpty() }
+        }
+        comments(preferred)?.let { return it }
+        comments(attempt { match(film, index, platform, number) })?.let { return it }
+        fun key(title: String) = title.filterNot { it.isWhitespace() }.lowercase()
+        val title = key(film.title)
+        val results = attempt { search(film.title) }.orEmpty()
+        for (series in results) {
+            if (key(series.title.substringBefore(" · ")) != title) continue
+            comments(series.forEpisode(number))?.let { return it }
+            if (tried.size >= 4) break
+        }
+        if (empty) return emptyList()
+        failure?.let { if (it !is ServiceError || it.status !in listOf(404, 405)) throw it }
+        return null
     }
 
     suspend fun load(track: Track): List<Comment> {

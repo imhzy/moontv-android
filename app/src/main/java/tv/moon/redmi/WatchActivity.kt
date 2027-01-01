@@ -69,9 +69,13 @@ class WatchActivity : TvActivity(), Player.Listener {
     private var skip = Skip()
     private var bypassIntro = false
     private var bypassOutro = false
+    private var activeBufferMode = BufferMode.AGGRESSIVE
+    private val savedBufferMode get() = BufferMode.from(settings.getString("vodBufferMode", null))
+    private fun bufferTarget(mode: BufferMode) =
+        mode.target(live, app.economy, (Runtime.getRuntime().maxMemory() / 1048576).toInt())
+
     private var speed = 1f
-    private var selectedSeries: Series? = null
-    private var trackDelta = 0
+    private var selection: TrackSelection? = null
     private val total get() = (player?.duration ?: 0L).coerceAtLeast(0L)
     private val pos get() = target ?: player?.currentPosition?.coerceAtLeast(0) ?: position
     private val showDm get() = settings.getBoolean("show", true)
@@ -160,10 +164,12 @@ class WatchActivity : TvActivity(), Player.Listener {
         super.onStart()
         if (!::queue.isInitialized || player != null) return
         val small = app.economy
+        activeBufferMode = savedBufferMode
+        val bufferTarget = bufferTarget(activeBufferMode)
         val load = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(if (live) 4000 else 10000, if (live) 12000 else if (small) 24000 else 40000,
+            .setBufferDurationsMs(bufferTarget.refillSeconds * 1000, bufferTarget.maxSeconds * 1000,
                 if (live) 900 else 1300, 2500)
-            .setTargetBufferBytes((if (small) 22 else 48) * 1024 * 1024)
+            .setTargetBufferBytes(bufferTarget.targetMiB * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false).build()
         val client = publicHttp.newBuilder().callTimeout(0, TimeUnit.SECONDS)
             .readTimeout(14, TimeUnit.SECONDS).build()
@@ -591,7 +597,8 @@ class WatchActivity : TvActivity(), Player.Listener {
     private fun moreMenu(focus: Int = 0) {
         val next = settings.getBoolean("next", true)
         choose("播放设置", listOf("上一集", "从头播放", "自动连播    ${if (next) "开" else "关"}",
-            "智能广告过滤    $adModeLabel", "画面比例", "视频清晰度", "音轨", "内嵌字幕", "播放信息"), focusAt = focus) { i ->
+            "智能广告过滤    $adModeLabel", "画面比例", "视频清晰度", "音轨", "内嵌字幕", "播放信息",
+            "点播缓冲    ${savedBufferMode.label}"), focusAt = focus) { i ->
             when (i) {
                 0 -> step(-1)
                 1 -> begin()
@@ -612,7 +619,23 @@ class WatchActivity : TvActivity(), Player.Listener {
                 6 -> trackMenu(C.TRACK_TYPE_AUDIO, "音轨", i)
                 7 -> trackMenu(C.TRACK_TYPE_TEXT, "内嵌字幕", i)
                 8 -> playbackInfo()
+                9 -> bufferMenu(i)
             }
+        }
+    }
+
+    private fun bufferMenu(row: Int) {
+        val modes = BufferMode.entries
+        val labels = modes.map { mode ->
+            val target = bufferTarget(mode)
+            "${mode.label}    预缓冲 ${target.maxSeconds} 秒    ${target.targetMiB} MiB"
+        }
+        choose("点播缓冲（重新进入播放页生效）", labels, modes.indexOf(savedBufferMode),
+            back = { moreMenu(row) }) { index ->
+            val mode = modes[index]
+            settings.edit().putString("vodBufferMode", mode.name).apply()
+            if (mode != activeBufferMode) note("已保存，重新进入播放页后生效")
+            moreMenu(row)
         }
     }
 
@@ -640,7 +663,7 @@ class WatchActivity : TvActivity(), Player.Listener {
                     format?.codecs ?: format?.sampleMimeType.orEmpty(),
                     "已渲染    ${stats?.renderedOutputBufferCount ?: 0} 帧",
                     "已丢弃    ${stats?.droppedBufferCount ?: 0} 帧",
-                    "缓冲    ${p.totalBufferedDuration / 1000} 秒",
+                    "缓冲    ${p.totalBufferedDuration / 1000} 秒    当前档位    ${activeBufferMode.label}",
                     "弹幕    ${danmaku.comments.size} 条",
                     adSummary(),
                     if (app.economy) "低内存模式" else "标准内存模式").joinToString("\n")
@@ -713,7 +736,7 @@ class WatchActivity : TvActivity(), Player.Listener {
         danmaku.comments = emptyList()
         if (!showDm) { dmStatus = "弹幕已关"; return }
         dmStatus = "匹配弹幕中…"
-        val selected = selectedSeries?.tracks?.getOrNull(trackNumber() + trackDelta)
+        val selected = selection?.resolve(trackNumber() + 1)
         if (manual == null && selected == null && EpisodeGuide.isSpecial(film.label(index))) {
             dmStatus = "附加内容，可手动匹配弹幕"
             return
@@ -721,10 +744,10 @@ class WatchActivity : TvActivity(), Player.Listener {
         danmakuJob = ui.launch {
             try {
                 val api = commentService()
-                val track = manual ?: selected ?: api.match(film, index, settings.getString("platform", "bilibili1").orEmpty())
-                if (track == null) { dmStatus = "未匹配弹幕，可手动选择"; return@launch }
-                val comments = api.load(track)
+                val comments = if (manual != null) api.load(manual) else
+                    api.automatic(film, index, settings.getString("platform", "bilibili1").orEmpty(), selected)
                 ensureActive()
+                if (comments == null) { dmStatus = "未匹配弹幕，可手动选择"; return@launch }
                 danmaku.comments = comments
                 dmStatus = if (comments.isEmpty()) "本集暂无弹幕" else "${comments.size} 条弹幕"
             } catch (e: CancellationException) { throw e }
@@ -751,8 +774,7 @@ class WatchActivity : TvActivity(), Player.Listener {
                         val series = results[r]
                         choose(series.title, series.tracks.map { it.title.ifBlank { it.id } }, trackNumber(),
                             back = { sources(r) }) { t ->
-                            selectedSeries = series
-                            trackDelta = t - trackNumber()
+                            selection = TrackSelection(series, t, trackNumber() + 1)
                             settings.edit().putBoolean("show", true).apply()
                             danmaku.configure()
                             loadComments(series.tracks[t])
@@ -786,7 +808,7 @@ class WatchActivity : TvActivity(), Player.Listener {
                 }
                 1 -> prompt("搜索弹幕", "片名", film.title, back = { danmakuMenu(i) }) { manual(it) }
                 2 -> {
-                    selectedSeries = null
+                    selection = null
                     settings.edit().putBoolean("show", true).apply()
                     danmaku.configure()
                     loadComments()
